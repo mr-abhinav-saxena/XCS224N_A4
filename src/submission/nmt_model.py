@@ -66,6 +66,25 @@ class NMT(nn.Module):
         ###     Dropout Layer:
         ###         https://pytorch.org/docs/stable/generated/torch.nn.Dropout.html#torch.nn.Dropout
         ### START CODE HERE (~8 Lines)
+        self.encoder = nn.LSTM(input_size=embed_size, hidden_size=self.hidden_size, num_layers=1, bias=True, bidirectional=True)
+        
+        # Input to LSTM cell in decoder is concatenation of hidden state and input state, so input size is hidden_size + embed_size
+        self.decoder = nn.LSTMCell(input_size=self.hidden_size + embed_size, hidden_size=self.hidden_size, bias=True)
+
+        # Take hidden state and cell state from encoder, which are of size 2*hidden_size (because encoder is bidirectional), and project them to size hidden_size for the decoder's initial hidden and cell state
+        self.h_projection = nn.Linear(in_features=2*self.hidden_size, out_features=self.hidden_size, bias=False)
+        self.c_projection = nn.Linear(in_features=2*self.hidden_size, out_features=self.hidden_size, bias=False)
+
+        # Take encoder hidden states of size 2*hidden_size and project them to size hidden_size for computing attention scores
+        self.att_projection = nn.Linear(in_features=2*self.hidden_size, out_features=self.hidden_size, bias=False)
+        
+        # After decoding, we will concatenate the decoder hidden state (size hidden_size), the attention output (size 2*hidden_size), and project this to size hidden_size for computing output scores over the target vocabulary. So input size is hidden_size + 2*hidden_size, output size is hidden_size.
+        self.combined_output_projection = nn.Linear(in_features=self.hidden_size + 2*self.hidden_size, out_features=self.hidden_size, bias=False)
+        
+        # After computing the combined output values, we will project this to the size of the target vocabulary to compute scores over the target vocabulary. So input size is hidden_size, output size is size of target vocabulary.
+        self.target_vocab_projection = nn.Linear(in_features=self.hidden_size, out_features=len(self.vocab.tgt), bias=False)
+
+        self.dropout = nn.Dropout(p=self.dropout_rate)
         ### END CODE HERE
 
 
@@ -154,6 +173,17 @@ class NMT(nn.Module):
         ###     Tensor Permute:
         ###         https://pytorch.org/docs/stable/generated/torch.permute.html#torch.permute
         ### START CODE HERE (~ 8 Lines)
+        X = self.model_embeddings.source(source_padded)  # (src_len, b, e)
+        packed_X = pack_padded_sequence(X, lengths=source_lengths, enforce_sorted=True)
+        
+        packed_enc_hiddens, (last_hidden, last_cell) = self.encoder(packed_X)
+        enc_hiddens, _ = pad_packed_sequence(packed_enc_hiddens)  # (src_len, b, h*2)
+        enc_hiddens = enc_hiddens.permute(1, 0, 2)  # (b, src_len, h*2)
+
+        init_decoder_hidden = self.h_projection(torch.cat((last_hidden[0], last_hidden[1]), dim=1))  # concatenate the forward and backward hidden states, then project to get initial decoder hidden state (b, 2*h)
+        init_decoder_cell = self.c_projection(torch.cat((last_cell[0], last_cell[1]), dim=1))  # concatenate the forward and backward cell states, then project to get initial decoder cell state (b, 2*h)
+        
+        dec_init_state = (init_decoder_hidden, init_decoder_cell)
         ### END CODE HERE
 
         return enc_hiddens, dec_init_state
@@ -174,7 +204,7 @@ class NMT(nn.Module):
         @returns combined_outputs (Tensor): combined output tensor  (tgt_len, b,  h), where
                                         tgt_len = maximum target sentence length, b = batch_size,  h = hidden size
         """
-        # Chop of the <END> token for max length sentences.
+        # Chop off the <END> token for max length sentences.
         target_padded = target_padded[:-1]
 
         # Initialize the decoder state (hidden and cell)
@@ -222,6 +252,19 @@ class NMT(nn.Module):
         ###     Tensor Stacking:
         ###         https://pytorch.org/docs/stable/generated/torch.stack.html#torch-stack
         ### START CODE HERE (~9 Lines)
+        enc_hiddens_proj = self.att_projection(enc_hiddens)  # (b, src_len, h)
+        
+        Y = self.model_embeddings.target(target_padded)  # (tgt_len, b, e)
+
+        Y_split = torch.split(tensor=Y, split_size_or_sections=1, dim=0)
+        for Y_t in Y_split:
+            Y_t = Y_t.squeeze(dim=0)  # (b, e)
+            Ybar_t = torch.cat((Y_t, o_prev), dim=1)  # (b, e + h)
+            dec_state, o_t, _ = self.step(Ybar_t, dec_state, enc_hiddens, enc_hiddens_proj, enc_masks)
+            combined_outputs.append(o_t)
+            o_prev = o_t
+        
+        combined_outputs = torch.stack(combined_outputs, dim=0)
         ### END CODE HERE
 
         return combined_outputs
@@ -279,11 +322,14 @@ class NMT(nn.Module):
         ###         https://pytorch.org/docs/stable/generated/torch.squeeze.html#torch-squeeze
 
         ### START CODE HERE (~3 Lines)
+        dec_hidden, dec_cell = self.decoder(Ybar_t, dec_state)  # dec_hidden and dec_cell are both (b, h)
+        dec_state = (dec_hidden, dec_cell)
+        e_t = torch.bmm(enc_hiddens_proj, dec_hidden.unsqueeze(2)).squeeze(2)  # (b, src_len, h) bmm (b, h, 1) -> (b, src_len, 1) -> squeeze to (b, src_len)
         ### END CODE HERE
 
         # Set e_t to -inf where enc_masks has 1
         if enc_masks is not None:
-            e_t.data.masked_fill_(enc_masks.bool(), -float('inf'))
+            e_t.data.masked_fill_(enc_masks.bool(), -float('inf')) # Attention becomes very small for masked positions, so that after applying softmax, these positions will have zero attention weight.
 
         ### TODO:
         ###     1. Apply softmax to e_t to yield alpha_t
@@ -312,6 +358,11 @@ class NMT(nn.Module):
         ###     Tanh:
         ###         https://pytorch.org/docs/stable/generated/torch.tanh.html#torch-tanh
         ### START CODE HERE (~6 Lines)
+        alpha_t = F.softmax(e_t, dim=1)  # (b, src_len)
+        a_t = torch.bmm(alpha_t.unsqueeze(dim=1), enc_hiddens).squeeze(dim=1)  # (b, 1, src_len) bmm (b, src_len, 2h) -> (b, 1, 2h) -> squeeze to (b, 2h)
+        U_t = torch.cat((dec_hidden, a_t), dim=1)  # (b, h + 2h) = (b, 3h)
+        V_t = self.combined_output_projection(U_t)  # (b, h)
+        O_t = self.dropout(torch.tanh(V_t))  # (b, h)
         ### END CODE HERE
 
         combined_output = O_t

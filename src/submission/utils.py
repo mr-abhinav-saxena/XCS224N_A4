@@ -28,7 +28,7 @@ def pad_sents(sents, pad_token):
     """ Pad list of sentences according to the longest sentence in the batch.
         The paddings should be at the end of each sentence.
 
-    Note: this function an be also used when the params are list[list[int]] and (int)
+    Note: this function can be also used when the params are list[list[int]] and (int)
 
     @param sents (list[list[str]]): list of sentences, where each sentence
                                     is represented as a list of words
@@ -40,6 +40,12 @@ def pad_sents(sents, pad_token):
     sents_padded = []
 
     ### START CODE HERE (~6 Lines)
+    max_len = max(len(sent) for sent in sents)
+
+    for sent in sents:
+        curr_len = len(sent)
+        padded_sent = sent + [pad_token] * (max_len - curr_len)
+        sents_padded.append(padded_sent)
     ### END CODE HERE
 
     return sents_padded
