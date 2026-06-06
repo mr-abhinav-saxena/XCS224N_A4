@@ -139,3 +139,8 @@ main.pdf
 *_(soln)*
 *_(soln)/*
 .DS_Store
+
+# Do not upload large files (size of more than 100 MB) to Github.
+# These can be regenrated by running the code in the repository. If you want to upload large files, please use Git LFS (Large File Storage).
+src/model.bin
+src/model.bin.optim
